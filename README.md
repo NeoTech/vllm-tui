@@ -4,7 +4,8 @@ A live terminal dashboard and a scriptable CLI for a vLLM server's Prometheus `/
 It shows generation and per-request speed, prefill, MTP (speculative decoding) acceptance, latency,
 KV cache usage and prefix-cache hits.
 
-It runs on Linux, Windows and macOS as a single binary with no runtime dependencies.
+It runs on Linux and Windows as a single binary with no runtime dependencies (on macOS, build it
+from source with `cargo build --release`).
 
 ## Design: a command core with a TUI on top
 
@@ -65,4 +66,4 @@ cargo test
 ```
 
 Rust 1.88 or newer. `.github/workflows/release.yml` builds static Linux binaries (x86_64, aarch64, armv7),
-Windows x86_64 and macOS (Apple Silicon). Pushing a `v*` tag publishes them as a GitHub release.
+and Windows x86_64 (no macOS). Pushing a `v*` tag publishes them as a GitHub release.
