@@ -7,7 +7,7 @@ use engine::format;
 use engine::session::{Command, Config, Output, Reading, Session, parse_duration};
 use std::time::{Duration, Instant};
 
-/// Live view of a vLLM server's /metrics: throughput, MTP acceptance, latency, KV cache.
+/// Live view of a vLLM or Nibbler server's /metrics: throughput, MTP acceptance, latency, KV cache.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -22,6 +22,10 @@ struct Cli {
     /// Smooth rates over this many polls.
     #[arg(long, short, global = true, default_value_t = 5)]
     window: usize,
+
+    /// API key, sent as `Authorization: Bearer` (Nibbler started with `--api-key` needs it).
+    #[arg(long, global = true, env = "VLLM_TUI_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -67,6 +71,7 @@ fn main() -> Result<()> {
         url: cli.url,
         interval: cli.interval,
         window: cli.window,
+        api_key: cli.api_key.filter(|k| !k.is_empty()),
     });
     match cli.command.unwrap_or(Cmd::Tui) {
         Cmd::Tui => tui::run(session),

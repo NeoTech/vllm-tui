@@ -4,7 +4,8 @@ Guidance for coding agents working in this repository. Read this before changing
 
 ## What this is
 
-`vllm-tui` is a small Rust tool that polls a vLLM server's Prometheus `/metrics` endpoint and shows
+`vllm-tui` is a small Rust tool that polls a vLLM server's Prometheus `/metrics` endpoint (or a
+[Nibbler](https://github.com/HelgeMagnusKeck/Nibbler) server's JSON one) and shows
 live throughput, MTP (speculative decoding) acceptance, latency, KV cache and prefix-cache stats.
 It has a scriptable CLI and a ratatui dashboard. It started as a spike; keep it small and simple.
 
@@ -32,6 +33,8 @@ src/main.rs                  CLI (clap): tui (default), snapshot, rates, watch, 
 src/tui.rs                   dashboard: App state, key handling, layout and widgets
 src/engine/mod.rs            module list (named `engine`, not `core`, to avoid clashing with Rust's core crate)
 src/engine/prom.rs           Prometheus text-format parser → Vec<Sample{name, labels, value}>
+src/engine/nibbler.rs        Nibbler: serde types for /metrics, /slots, /props, /api/agents; Tracker maps them
+                             to Counters + Gauges + NibblerView (slots, finished requests, agents)
 src/engine/metrics.rs        Counters (from samples), Counters::delta / add, Histogram quantiles,
                              Gauges, Stats::compute (all derived numbers)
 src/engine/session.rs        Command enum + parser, Session (polling state, history, window),
@@ -42,14 +45,18 @@ src/engine/format.rs         plain-text rendering of Readings for the CLI + numb
 
 ### Data flow
 
-1. `Session::fetch` GETs `/metrics` (ureq, 5 s timeout) → `prom::parse` → `Vec<Sample>`.
-2. `Counters::from_samples` sums counters across label sets (e.g. all `finished_reason`s) and
+1. `Session::fetch` GETs `/metrics` (ureq, 5 s timeout) and returns a backend-neutral `Scrape`
+   (counters, gauges, model, optional `NibblerView`). A body that starts with `{` is Nibbler:
+   `fetch_nibbler` then also GETs `/slots`, `/props` (once per run) and `/api/agents` (optional).
+   Otherwise `prom::parse` → `Vec<Sample>`.
+2. vLLM: `Counters::from_samples` sums counters across label sets (e.g. all `finished_reason`s) and
    builds histograms (`_sum`, `_count`, `_bucket{le}`).
 3. On `Tick`, the difference to the previous scrape (`Counters::delta`) divided by the *measured*
    time between scrapes gives rates. A counter going down means the server restarted:
    the delta is dropped and `Reading.restarted` is set.
 4. Deltas are kept for the last `window` polls and summed for smoothed stats.
    `HistoryPoint`s (up to 1000) feed the TUI sparklines.
+   `Counters.epoch` (Nibbler's `totals.since`) changing also counts as a restart.
 5. `Stats::compute(counters, seconds)` derives every displayed number. With `seconds = None`
    (lifetime since server start) there are no rates, only ratios.
 
@@ -60,7 +67,8 @@ src/engine/format.rs         plain-text rendering of Readings for the CLI + numb
 | `gen_tps` | Δgeneration_tokens / Δt |
 | `prompt_tps` | Δprompt_tokens / Δt (includes prefix-cache hits) |
 | `prefill_tps` | (Δprompt_tokens − Δprefix_cache_hits) / Δt (actually computed) |
-| `per_request_tps` | (Δgenerated − Δttft_count) / Δinter_token_latency_sum |
+| `per_request_tps` | Δdecode_tokens / Δdecode_seconds (vLLM: generated − ttft_count over the ITL sum) |
+| `read_tps` | (Δprompt − Δprefix_hits) / Δread_seconds (Nibbler only) |
 | `step_ms` | inter-token latency mean; one step yields several tokens with MTP |
 | `spec_mean_len` | 1 + Δaccepted / Δdrafts |
 | `spec_accept_per_pos[n]` | Δaccepted at position n / Δdrafts |
@@ -69,6 +77,14 @@ src/engine/format.rs         plain-text rendering of Readings for the CLI + numb
 vLLM metric names are constants at the top of `metrics.rs`. `kv_cache_usage_perc` falls back to
 the older `gpu_cache_usage_perc`. Metric names change between vLLM versions; when one goes
 missing the stat shows `-` and nothing crashes. Keep it that way.
+
+### Nibbler
+
+Nibbler's totals cover finished requests only, so `Tracker::update` adds the running slots' tokens.
+Read `/metrics` before `/slots`: a request that ends in between is then counted in neither
+(a dip that the next poll makes up), never in both (that would look like a restart). Draft and
+first-token counts are not in the totals. They are summed from the `requests` list (by id, once)
+and so cover only the time since vllm-tui started. The README has the full table.
 
 ## Conventions
 
@@ -111,5 +127,6 @@ Bump `version` in `Cargo.toml` before tagging. Only tag when the user asks for a
 ## Known limitations / ideas
 
 - HTTP only, one server at a time, single engine (labels like `engine="0"` are summed).
+- Nibbler has no tokens/step, per-position acceptance or latency histograms; those show `-`.
 - The MTP layer's FP8 experts and other per-model details are out of scope; this tool only reads
   `/metrics`.

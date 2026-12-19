@@ -2,5 +2,6 @@
 
 pub mod format;
 pub mod metrics;
+pub mod nibbler;
 pub mod prom;
 pub mod session;

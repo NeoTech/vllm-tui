@@ -140,6 +140,8 @@ fn ratio(a: f64, b: f64) -> Option<f64> {
 /// The monotonically increasing counters, either absolute (since server start) or a difference.
 #[derive(Debug, Clone, Default)]
 pub struct Counters {
+    /// Identifies a server run where the backend says so (Nibbler's `totals.since`); a change means a restart.
+    pub epoch: Option<f64>,
     pub generated: f64,
     pub prompt: f64,
     pub itl: Histogram,
@@ -152,6 +154,11 @@ pub struct Counters {
     pub prefix_hits: f64,
     pub preemptions: f64,
     pub finished: f64,
+    /// Time spent reading (prefilling) prompts, where the backend reports it (Nibbler).
+    pub read_seconds: f64,
+    /// Tokens produced while decoding and the time that took, for the per-request speed.
+    pub decode_tokens: f64,
+    pub decode_seconds: f64,
 }
 
 impl Counters {
@@ -165,11 +172,19 @@ impl Counters {
                 accepted_per_pos[pos] += s.value;
             }
         }
+        let generated = total(samples, GEN);
+        let itl = Histogram::from_samples(samples, ITL);
+        let ttft = Histogram::from_samples(samples, TTFT);
         Counters {
-            generated: total(samples, GEN),
+            epoch: None,
+            // The first token of each request comes from prefill, not from a decode step.
+            decode_tokens: (generated - ttft.count).max(0.0),
+            decode_seconds: itl.sum,
+            read_seconds: 0.0,
+            generated,
             prompt: total(samples, PROMPT),
-            itl: Histogram::from_samples(samples, ITL),
-            ttft: Histogram::from_samples(samples, TTFT),
+            itl,
+            ttft,
             drafts: total(samples, DRAFTS),
             draft_tokens: total(samples, DRAFT_TOKENS),
             accepted: total(samples, ACCEPTED),
@@ -183,7 +198,8 @@ impl Counters {
 
     /// `self - prev`, or `None` when a counter went backwards (the server restarted).
     pub fn delta(&self, prev: &Counters) -> Option<Counters> {
-        let reset = self.generated < prev.generated
+        let reset = self.epoch != prev.epoch
+            || self.generated < prev.generated
             || self.prompt < prev.prompt
             || self.itl.count < prev.itl.count
             || self.finished < prev.finished;
@@ -192,6 +208,10 @@ impl Counters {
         }
         let d = |a: f64, b: f64| (a - b).max(0.0);
         Some(Counters {
+            epoch: self.epoch,
+            read_seconds: d(self.read_seconds, prev.read_seconds),
+            decode_tokens: d(self.decode_tokens, prev.decode_tokens),
+            decode_seconds: d(self.decode_seconds, prev.decode_seconds),
             generated: d(self.generated, prev.generated),
             prompt: d(self.prompt, prev.prompt),
             itl: self.itl.delta(&prev.itl),
@@ -230,6 +250,9 @@ impl Counters {
         self.prefix_hits += o.prefix_hits;
         self.preemptions += o.preemptions;
         self.finished += o.finished;
+        self.read_seconds += o.read_seconds;
+        self.decode_tokens += o.decode_tokens;
+        self.decode_seconds += o.decode_seconds;
     }
 }
 
@@ -240,6 +263,8 @@ pub struct Gauges {
     pub waiting: f64,
     /// Fraction 0..1 of the KV cache in use.
     pub kv_usage: Option<f64>,
+    /// Mean decode speed of the requests decoding right now (Nibbler's slots; vLLM has no such gauge).
+    pub decode_tps: Option<f64>,
 }
 
 impl Gauges {
@@ -248,6 +273,7 @@ impl Gauges {
             running: total(samples, RUNNING),
             waiting: total(samples, WAITING),
             kv_usage: sum_of(samples, KV_USAGE).or_else(|| sum_of(samples, KV_USAGE_OLD)),
+            decode_tps: None,
         }
     }
 }
@@ -263,6 +289,8 @@ pub struct Stats {
     pub prompt_tps: Option<f64>,
     /// Prompt tokens actually computed per second (prompt minus prefix-cache hits).
     pub prefill_tps: Option<f64>,
+    /// Prompt tokens computed per second of reading time (Nibbler only: it reports its own reading clock).
+    pub read_tps: Option<f64>,
     /// Decode speed one request sees: tokens after the first, divided by time spent decoding.
     pub per_request_tps: Option<f64>,
     /// Mean time per decode step (with speculation, one step yields several tokens).
@@ -292,7 +320,8 @@ impl Stats {
             gen_tps: rate(c.generated),
             prompt_tps: rate(c.prompt),
             prefill_tps: rate((c.prompt - c.prefix_hits).max(0.0)),
-            per_request_tps: ratio((c.generated - c.ttft.count).max(0.0), c.itl.sum),
+            read_tps: ratio((c.prompt - c.prefix_hits).max(0.0), c.read_seconds),
+            per_request_tps: ratio(c.decode_tokens, c.decode_seconds),
             step_ms: ms(c.itl.mean()),
             step_p50_ms: ms(c.itl.quantile(0.5)),
             step_p90_ms: ms(c.itl.quantile(0.9)),
